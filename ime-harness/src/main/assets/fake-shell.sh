@@ -34,13 +34,25 @@ report() {
     printf '\033]7773;%s;%s\a' "$CUR" "$_b"
 }
 
+place_cursor() {
+    printf '\r'
+    _n=$(( ${#PROMPT} + CUR ))
+    # CSI C with a 0 argument still moves one column, so guard it.
+    [ "$_n" -gt 0 ] && printf '\033[%dC' "$_n"
+}
+
 redraw() {
-    printf '\r\033[2K%s%s' "$PROMPT" "$BUF"
-    _n=$(( ${#BUF} - CUR ))
-    while [ "$_n" -gt 0 ]; do printf '\033[D'; _n=$(( _n - 1 )); done
+    # Draw, then erase the tail - never erase then draw. Erase-first leaves a blank frame on
+    # screen for one refresh, which is what reads as the line flickering out and back on every
+    # single keystroke.
+    printf '\r%s%s\033[K' "$PROMPT" "$BUF"
+    place_cursor
 }
 
 sync_all() { redraw; report; }
+
+# A caret move changes no text, so repainting the line for one would flicker for nothing.
+sync_cursor() { place_cursor; report; }
 
 insert() {
     BUF="${BUF:0:CUR}$1${BUF:CUR}"
@@ -126,10 +138,10 @@ handle_csi() {
         _params="$_params$_c"
     done
     case "$_params$_final" in
-        D)  [ "$CUR" -gt 0 ] && CUR=$(( CUR - 1 )) ;;
-        C)  [ "$CUR" -lt "${#BUF}" ] && CUR=$(( CUR + 1 )) ;;
-        H)  CUR=0 ;;
-        F)  CUR=${#BUF} ;;
+        D)  [ "$CUR" -gt 0 ] && CUR=$(( CUR - 1 )); sync_cursor; return 0 ;;
+        C)  [ "$CUR" -lt "${#BUF}" ] && CUR=$(( CUR + 1 )); sync_cursor; return 0 ;;
+        H)  CUR=0; sync_cursor; return 0 ;;
+        F)  CUR=${#BUF}; sync_cursor; return 0 ;;
         A)  history_prev ;;
         B)  history_next ;;
         '3~')     [ "$CUR" -lt "${#BUF}" ] && BUF="${BUF:0:CUR}${BUF:$(( CUR + 1 ))}" ;;
@@ -173,8 +185,8 @@ while IFS= read -r -N1 ch; do
         9)      complete_word; sync_all ;;
         127|8)  backspace; sync_all ;;
         3)      BUF=''; CUR=0; sync_all ;;
-        1)      CUR=0; sync_all ;;
-        5)      CUR=${#BUF}; sync_all ;;
+        1)      CUR=0; sync_cursor ;;
+        5)      CUR=${#BUF}; sync_cursor ;;
         *)      if [ "$code" -ge 32 ]; then insert "$ch"; sync_all; fi ;;
     esac
 done

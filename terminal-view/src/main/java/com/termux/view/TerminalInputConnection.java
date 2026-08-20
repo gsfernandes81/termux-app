@@ -2,7 +2,6 @@ package com.termux.view;
 
 import android.annotation.TargetApi;
 import android.os.Build;
-import android.os.SystemClock;
 import android.text.SpannableStringBuilder;
 import android.text.TextUtils;
 import android.view.KeyEvent;
@@ -37,13 +36,6 @@ import android.view.inputmethod.SurroundingText;
  */
 final class TerminalInputConnection extends BaseInputConnection {
 
-    /**
-     * How long after an outgoing edit to keep trusting the mirror over the shell's reports. A
-     * report generated before our keystrokes were processed describes the line as it was, so
-     * applying it would undo the keystroke the user just made.
-     */
-    private static final long LOCAL_EDIT_WINDOW_MS = 250;
-
     private static final String ESC = "\033";
     private static final String CURSOR_LEFT = ESC + "[D";
     private static final String CURSOR_RIGHT = ESC + "[C";
@@ -66,7 +58,18 @@ final class TerminalInputConnection extends BaseInputConnection {
     private boolean mMonitorExtracted;
     private int mExtractedToken;
 
-    private long mLocalEditUntil;
+    /**
+     * What the shell's line will be once every byte we have written has been processed.
+     *
+     * <p>Outgoing edits MUST be diffed against this and not against the shell's last report.
+     * Reports lag behind by a pty round trip, so during fast typing several edits are computed
+     * from the same stale line: diffing "he" against a shell we still believe is empty re-sends
+     * the "h", giving "hhe". The same staleness makes caret moves overshoot and then fail the
+     * fast-path tests, falling into the clear-and-repaste branch - which is the caret teleporting
+     * to the end of the line and the text blinking out and back.
+     */
+    private String mPendingLine = "";
+    private int mPendingCursor;
 
     TerminalInputConnection(TerminalView view) {
         super(view, true);
@@ -82,14 +85,12 @@ final class TerminalInputConnection extends BaseInputConnection {
      *
      * @return whether the mirror changed and the IME needs telling.
      */
-    boolean adoptShellLine(String line, int cursor, boolean force) {
-        if (!force && SystemClock.uptimeMillis() < mLocalEditUntil
-            && !TextUtils.equals(mText, line)) {
-            // An edit of ours is still in flight; this report predates it. The poll that follows
-            // our write will report again, and that one will agree with the mirror.
-            return false;
-        }
+    boolean adoptShellLine(String line, int cursor) {
+        // Whether this report is safe to believe is decided by the view, which knows whether any
+        // of our writes are still in flight - see TerminalView.syncShellLineMirror().
         cursor = clamp(cursor, 0, line.length());
+        mPendingLine = line;
+        mPendingCursor = cursor;
         if (TextUtils.equals(mText, line) && mCursor == cursor) return false;
         mText.clear();
         mText.append(line);
@@ -290,11 +291,9 @@ final class TerminalInputConnection extends BaseInputConnection {
      * whole, which is always correct.
      */
     private void pushToShell() {
-        String shell = mView.getShellLineText();
-        int shellCursor = mView.getShellLineCursor();
+        String shell = mPendingLine;
+        int shellCursor = mPendingCursor;
         String target = mText.toString();
-
-        mLocalEditUntil = SystemClock.uptimeMillis() + LOCAL_EDIT_WINDOW_MS;
 
         // Where the shell's caret will sit once the keystrokes below have landed. Tracking this
         // rather than assuming end-of-line is what makes a bare cursor move emit the right number
@@ -324,6 +323,8 @@ final class TerminalInputConnection extends BaseInputConnection {
             caretAfter = target.length();
         }
         mView.sendShellLineBytes(arrows(mCursor - caretAfter));
+        mPendingLine = target;
+        mPendingCursor = mCursor;
         mView.scheduleShellLinePoll();
     }
 

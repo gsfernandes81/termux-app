@@ -322,6 +322,13 @@ public final class TerminalView extends View {
     private TerminalInputConnection mShellInputConnection;
     private long mShellLineSerialSeen = -1;
     private boolean mShellLineWasValid;
+    /**
+     * Whether we have written to the shell since the last poll went out. The pty is a FIFO and the
+     * shell processes it in order, so a report that arrives with this false necessarily reflects
+     * everything we have sent; with it true, the report predates writes still in flight and must
+     * be ignored or it would undo them.
+     */
+    private boolean mShellWritesPending;
 
     private final Runnable mShellLinePollRunnable = new Runnable() {
         @Override
@@ -330,6 +337,8 @@ public final class TerminalView extends View {
             // would land in a foreground program as garbage.
             if (mEmulator != null && mTermSession != null && mEmulator.isShellAtPrompt()) {
                 mTermSession.write(SHELL_LINE_POLL);
+                // Written after every pending byte, so the reply describes all of them.
+                mShellWritesPending = false;
             }
         }
     };
@@ -354,6 +363,7 @@ public final class TerminalView extends View {
      */
     void scheduleShellLinePoll() {
         if (mEmulator == null || !mEmulator.isShellAtPrompt()) return;
+        mShellWritesPending = true;
         removeCallbacks(mShellLinePollRunnable);
         postDelayed(mShellLinePollRunnable, SHELL_LINE_POLL_DELAY_MS);
     }
@@ -383,10 +393,12 @@ public final class TerminalView extends View {
         }
         if (!valid || mShellInputConnection == null) return;
 
+        if (mShellWritesPending) return;
+
         long serial = mEmulator.getShellLineSerial();
         if (serial == mShellLineSerialSeen) return;
         mShellLineSerialSeen = serial;
-        if (mShellInputConnection.adoptShellLine(mEmulator.getShellLine(), mEmulator.getShellLineCursor(), false)) {
+        if (mShellInputConnection.adoptShellLine(mEmulator.getShellLine(), mEmulator.getShellLineCursor())) {
             mShellInputConnection.notifyImeOfChange(getInputMethodManager());
         }
     }
@@ -417,7 +429,7 @@ public final class TerminalView extends View {
             }
 
             mShellInputConnection = new TerminalInputConnection(this);
-            mShellInputConnection.adoptShellLine(line, cursor, true);
+            mShellInputConnection.adoptShellLine(line, cursor);
             mShellLineSerialSeen = mEmulator.getShellLineSerial();
             mShellLineWasValid = true;
             return mShellInputConnection;
