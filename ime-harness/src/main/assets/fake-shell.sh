@@ -27,6 +27,12 @@ ENQ=$'\005'
 PROMPT='harness$ '
 BUF=''
 CUR=0
+COLS=80
+# Which row of the wrapped line the caret was left on. Repainting means going back to the FIRST
+# row of the line, and the only way to find it is to remember how far down we are: CR returns to
+# the start of the current row, so on a wrapped line it lands mid-line and paints the prompt and
+# text a second time on the continuation row.
+CARET_ROW=0
 HIST_INDEX=0
 # Echoed back in every report so the terminal can tell a fresh reply from a stale one.
 REPORT_ID=0
@@ -45,18 +51,50 @@ report() {
     printf '\033]7773;%s;%s;%s\a' "$REPORT_ID" "$CUR" "$_b"
 }
 
-place_cursor() {
-    # Absolute column (CHA), one sequence. Doing this as CR followed by CUF renders an
-    # intermediate frame with the caret at column 0, which reads as the caret flashing to
-    # the start of the line before landing.
-    printf '\033[%dG' $(( ${#PROMPT} + CUR + 1 ))
+read_terminal_size() {
+    # One fork, and only at startup or on a resize - never on the keystroke path.
+    set -- $(stty size 2>/dev/null)
+    [ -n "$2" ] && COLS="$2"
+    [ "$COLS" -lt 20 ] && COLS=20
+}
+
+# Where the caret sits, in rows and columns from the start of the logical line.
+caret_position() {
+    _pos=$(( ${#PROMPT} + CUR ))
+    _row=$(( _pos / COLS ))
+    _col=$(( _pos % COLS ))
+}
+
+move_to_caret_row() {
+    # $1 is the row we are on now; move to $_row and set the column.
+    _delta=$(( _row - $1 ))
+    [ "$_delta" -gt 0 ] && printf '\033[%dB' "$_delta"
+    [ "$_delta" -lt 0 ] && printf '\033[%dA' $(( - _delta ))
+    printf '\033[%dG' $(( _col + 1 ))
+    CARET_ROW=$_row
 }
 
 redraw() {
-    # Draw, then erase the tail. Erase-first leaves a blank frame on screen for a refresh,
-    # which reads as the text blinking out and back on every keystroke.
-    printf '\r%s%s\033[K' "$PROMPT" "$BUF"
-    place_cursor
+    # Back to the first row of the logical line, then erase everything from there down: a plain
+    # erase-to-end-of-line would leave the tail of a wrapped line behind.
+    [ "$CARET_ROW" -gt 0 ] && printf '\033[%dA' "$CARET_ROW"
+    printf '\r\033[J'
+    printf '%s%s' "$PROMPT" "$BUF"
+
+    _end=$(( ${#PROMPT} + ${#BUF} ))
+    _end_row=$(( _end / COLS ))
+    # When text ends exactly on a row boundary the terminal holds the wrap pending and leaves the
+    # caret in the last column of the row it just filled, rather than at the start of the next.
+    [ "$_end" -gt 0 ] && [ $(( _end % COLS )) -eq 0 ] && _end_row=$(( _end_row - 1 ))
+
+    caret_position
+    move_to_caret_row "$_end_row"
+}
+
+place_cursor() {
+    # A caret move repaints nothing; it just walks from wherever the caret is to where it belongs.
+    caret_position
+    move_to_caret_row "$CARET_ROW"
 }
 
 insert() {
@@ -136,6 +174,7 @@ read_paste() {
 new_prompt() {
     # Both sides reset their report id at a prompt, so they cannot drift apart.
     REPORT_ID=0
+    CARET_ROW=0
     printf '\033]133;A\a'
     redraw
     report
@@ -186,6 +225,8 @@ execute() {
 
 # Raw mode: this program does its own line editing, so the pty must not do any.
 stty raw -echo 2>/dev/null
+read_terminal_size
+trap read_terminal_size WINCH
 
 printf '\033[2J\033[H'
 printf 'IME harness %s\r\n' "${HARNESS_VERSION:-unknown}"
