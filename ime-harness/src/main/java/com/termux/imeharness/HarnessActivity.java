@@ -3,10 +3,12 @@ package com.termux.imeharness;
 import android.app.Activity;
 import android.content.Context;
 import android.graphics.Color;
+import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.widget.Toast;
 import android.view.inputmethod.InputMethodManager;
 
 import androidx.annotation.NonNull;
@@ -55,6 +57,14 @@ public final class HarnessActivity extends Activity {
         mTerminalView = new TerminalView(this, null);
         mTerminalView.setBackgroundColor(Color.BLACK);
         mTerminalView.setKeepScreenOn(true);
+        // TerminalView never makes itself focusable - the app does it in its XML layout
+        // (android:focusableInTouchMode="true" in activity_termux.xml). Constructing the view in
+        // code skips that, requestFocus() then does nothing, and no IME ever attaches.
+        mTerminalView.setFocusable(true);
+        mTerminalView.setFocusableInTouchMode(true);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            mTerminalView.setDefaultFocusHighlightEnabled(false);
+        }
         // Must precede layout: setTextSize is what constructs the renderer, and updateSize()
         // dereferences it as soon as the view has a width.
         mTerminalView.setTextSize(dpToPx(9));
@@ -103,9 +113,23 @@ public final class HarnessActivity extends Activity {
         return out;
     }
 
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        // showSoftInput is ignored while the window is not focused, which is still the case when
+        // onCreate's post() runs. This is the first point at which it reliably takes.
+        if (hasFocus) showKeyboard();
+    }
+
     private void showKeyboard() {
+        mTerminalView.requestFocus();
         InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
-        if (imm != null) imm.showSoftInput(mTerminalView, InputMethodManager.SHOW_IMPLICIT);
+        if (imm == null) return;
+        if (!imm.showSoftInput(mTerminalView, InputMethodManager.SHOW_IMPLICIT)) {
+            // Racing the window becoming focusable; one retry is enough in practice.
+            mTerminalView.postDelayed(
+                () -> imm.showSoftInput(mTerminalView, InputMethodManager.SHOW_IMPLICIT), 250);
+        }
     }
 
     private int dpToPx(int dp) {
@@ -179,7 +203,12 @@ public final class HarnessActivity extends Activity {
 
         @Override public void onTitleChanged(@NonNull TerminalSession changedSession) { }
 
-        @Override public void onSessionFinished(@NonNull TerminalSession finishedSession) { finish(); }
+        @Override public void onSessionFinished(@NonNull TerminalSession finishedSession) {
+            // Deliberately not finish(): if /system/bin/sh or the script fails to start, silently
+            // closing the activity is indistinguishable from the app never having worked.
+            Toast.makeText(HarnessActivity.this,
+                "Shell exited (status " + finishedSession.getExitStatus() + ")", Toast.LENGTH_LONG).show();
+        }
 
         @Override public void onCopyTextToClipboard(@NonNull TerminalSession session, String text) { }
 
