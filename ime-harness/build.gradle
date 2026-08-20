@@ -1,0 +1,54 @@
+// A standalone test harness for the soft-keyboard line mirror.
+//
+// Its own applicationId and NO android:sharedUserId, so it installs alongside a real
+// Termux without a signature conflict, without uninstalling anything, and without a
+// bootstrap - it drives the real TerminalView, TerminalEmulator and
+// TerminalInputConnection against /system/bin/sh, which every Android device has.
+apply plugin: 'com.android.application'
+
+android {
+    namespace "com.termux.imeharness"
+    compileSdkVersion project.properties.compileSdkVersion.toInteger()
+
+    defaultConfig {
+        applicationId "com.termux.imeharness"
+        minSdkVersion project.properties.minSdkVersion.toInteger()
+        targetSdkVersion project.properties.targetSdkVersion.toInteger()
+        versionCode 1
+        versionName "1.0"
+    }
+
+    signingConfigs {
+        // Deliberately the same throwaway key the app module uses for debug builds. This
+        // app has no sharedUserId and holds no data, so the key grants nothing; using a
+        // fixed one keeps successive CI builds installable as updates over each other,
+        // which a per-machine auto-generated debug key would not.
+        harness {
+            storeFile file('../app/testkey_untrusted.jks')
+            keyAlias 'alias'
+            storePassword 'xrj45yWGLbsO7W0v'
+            keyPassword 'xrj45yWGLbsO7W0v'
+        }
+    }
+
+    buildTypes {
+        debug {
+            signingConfig signingConfigs.harness
+        }
+        release {
+            signingConfig signingConfigs.harness
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+}
+
+dependencies {
+    implementation project(":terminal-view")
+    // terminal-view keeps this `implementation`, so it is not on our classpath transitively.
+    implementation "androidx.annotation:annotation:1.9.0"
+}

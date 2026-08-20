@@ -110,3 +110,15 @@ jobs:
           name: ime-sync-fish-${{ github.sha }}
           path: ime-sync/ime-sync.fish
           if-no-files-found: error
+
+      # Small, self-contained, and the only artifact that can be installed next to a real
+      # Termux - so it is built unconditionally, signed key or not.
+      - name: Build the IME harness APK
+        run: ./gradlew --no-daemon :ime-harness:assembleDebug
+
+      - name: Attach the IME harness APK
+        uses: actions/upload-artifact@v6
+        with:
+          name: ime-harness-${{ github.sha }}
+          path: ime-harness/build/outputs/apk/debug/ime-harness-debug.apk
+          if-no-files-found: error
