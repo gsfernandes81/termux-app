@@ -38,9 +38,18 @@ function __ime_sync --description 'report fish line editor state to the terminal
     printf '\e]7773;%s;%s;%s\a' $id (commandline -C) $payload
 end
 
-function fish_user_key_bindings --description 'runs AFTER fish installs its ~124 defaults'
-    # These must live here rather than at the top level of a conf.d file: fish installs
-    # its default bindings after conf.d is sourced and would overwrite anything earlier.
+function __ime_install_bindings --description 'bind the terminal-to-shell commands'
+    # Deliberately NOT defined as `fish_user_key_bindings`. That is a single well-known function
+    # name that users very commonly define themselves; whichever of the two definitions is
+    # sourced last silently replaces the other. Verified: with a user-defined
+    # fish_user_key_bindings in config.fish, ours never runs - and the failure is worse than the
+    # feature being off, because the terminal would still see our reports, believe the shell
+    # speaks the protocol, and write commands the shell has not bound, which fish pastes into the
+    # command line as literal text.
+    #
+    # Installing from the first prompt instead is after fish's own defaults are in place and
+    # cannot collide with anything the user has defined.
+    set -q __ime_bindings_installed; and return 0
     for m in (bind --list-modes)
         # One binding per rotating query id. A key sequence cannot carry a parameter, so the
         # small fixed set is what makes an id possible on the fish side at all.
@@ -49,14 +58,25 @@ function fish_user_key_bindings --description 'runs AFTER fish installs its ~124
         end
         bind -M $m \e\[77\;81~ 'commandline -r ""; commandline -C 0'
         # `commandline -f X` QUEUES X: it has not run when the binding returns, so these
-        # deliberately do not sync inline. The terminal polls with ESC[77;77~ afterwards.
+        # deliberately do not sync inline. The terminal polls afterwards.
         bind -M $m \e\[77\;78~ 'commandline -f complete'
         bind -M $m \e\[77\;79~ 'commandline -f history-search-backward'
         bind -M $m \e\[77\;80~ 'commandline -f accept-autosuggestion'
     end
+    set -g __ime_bindings_installed 1
+    return 0
+end
+
+function __ime_rebind --on-variable fish_key_bindings --description 'reinstall after a mode switch'
+    # fish_vi_key_bindings and friends erase every binding before installing their own.
+    set -e __ime_bindings_installed
 end
 
 function __ime_prompt --on-event fish_prompt --description 'mirror becomes valid'
+    # Install first and report only on success: the terminal treats a report as the shell
+    # agreeing to accept our commands, so reporting without the bindings in place invites it to
+    # write sequences that would be pasted into the command line as text.
+    __ime_install_bindings; or return
     # Both sides reset the id at a prompt boundary so they cannot drift apart.
     printf '\e]133;A\a'
     __ime_sync 0

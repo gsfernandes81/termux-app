@@ -28,3 +28,25 @@ falls back to Termux's existing character-based input, unchanged.
 
 Then restart fish. Nothing needs enabling on the app side; the terminal switches itself
 on when it sees the first report.
+
+## Other shells
+
+The terminal side contains no fish-specific code: anything that emits OSC 7773 and the
+OSC 133 prompt marks, and binds the private CSI commands, works. Clients:
+
+| Shell | State | Notes |
+|---|---|---|
+| fish | `ime-sync.fish` | Reports on query and at each prompt. Mirror is stale inside the history pager. |
+| zsh  | `ime-sync.zsh`  | Best supported. `zle-line-pre-redraw` reports every buffer change, so no polling and no stale window - including during incremental search. |
+| bash | `ime-sync.bash` | Prototype. Works via `bind -x` + `READLINE_LINE`, but CTRL-R's search loop does not dispatch bindings, so the mirror goes stale there. Needs terminal-side invalidation on an unanswered query first. |
+
+## Safety
+
+The terminal writes its private sequences only at a shell that has reported OSC 7773 at
+the current prompt. This matters: OSC 133 prompt marks alone are a widely implemented
+standard (iTerm2, VS Code, WezTerm, bash-preexec), and a shell that sets them without
+speaking OSC 7773 has agreed to nothing. Writing a query at such a shell does not fail
+quietly - the sequence is unbound, and both fish and readline paste its literal
+characters into the user's command line.
+
+For the same reason a client must install its bindings *before* it first reports.

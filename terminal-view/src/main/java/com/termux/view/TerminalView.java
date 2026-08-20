@@ -340,7 +340,7 @@ public final class TerminalView extends View {
         public void run() {
             // Gated on the prompt: with no integration, or while a command is running, these bytes
             // would land in a foreground program as garbage.
-            if (mEmulator != null && mTermSession != null && mEmulator.isShellAtPrompt()) {
+            if (mEmulator != null && mTermSession != null && mEmulator.isShellLineValid()) {
                 mShellPollId = (mShellPollId + 1) % SHELL_LINE_POLL_IDS;
                 mTermSession.write("\033[77;77;" + mShellPollId + "~");
                 // Written after every pending byte, so the reply describes all of them.
@@ -368,7 +368,12 @@ public final class TerminalView extends View {
      * its own without wrapping every one of its key bindings.
      */
     void scheduleShellLinePoll() {
-        if (mEmulator == null || !mEmulator.isShellAtPrompt()) return;
+        // isShellLineValid(), not isShellAtPrompt(): the prompt marks alone are OSC 133, which is
+        // a widely implemented standard that iTerm2, VS Code, WezTerm and bash-preexec all emit.
+        // A shell that sets those marks but does not speak OSC 7773 has not agreed to anything,
+        // and writing a query at it does not fail quietly - the escape sequence is unbound, so
+        // readline and fish both paste its literal characters into the user's command line.
+        if (mEmulator == null || !mEmulator.isShellLineValid()) return;
         mShellWritesPending = true;
         removeCallbacks(mShellLinePollRunnable);
         postDelayed(mShellLinePollRunnable, SHELL_LINE_POLL_DELAY_MS);
