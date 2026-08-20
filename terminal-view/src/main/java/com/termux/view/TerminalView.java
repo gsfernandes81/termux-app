@@ -32,6 +32,7 @@ import android.view.autofill.AutofillValue;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.Scroller;
 
 import androidx.annotation.Nullable;
@@ -303,12 +304,127 @@ public final class TerminalView extends View {
         return true;
     }
 
+    /* ---- Shell line mirror: lets soft keyboards treat the command line as a text field ------ */
+
+    /** Asks an integrated shell to report its line buffer now. Bound in {@code ime-sync.fish}. */
+    static final String SHELL_LINE_POLL = "\033[77;77~";
+    /** Asks an integrated shell to empty its line buffer. Bound in {@code ime-sync.fish}. */
+    static final String SHELL_LINE_CLEAR = "\033[77;81~";
+
+    /**
+     * How long to wait after writing to the shell before asking it what its line looks like now.
+     * Long enough to coalesce a burst of keystrokes into one round trip, short enough that the
+     * keyboard is not left holding a stale document.
+     */
+    private static final long SHELL_LINE_POLL_DELAY_MS = 60;
+
+    /** Non-null only while an integrated shell is at a prompt. */
+    private TerminalInputConnection mShellInputConnection;
+    private long mShellLineSerialSeen = -1;
+    private boolean mShellLineWasValid;
+
+    private final Runnable mShellLinePollRunnable = new Runnable() {
+        @Override
+        public void run() {
+            // Gated on the prompt: with no integration, or while a command is running, these bytes
+            // would land in a foreground program as garbage.
+            if (mEmulator != null && mTermSession != null && mEmulator.isShellAtPrompt()) {
+                mTermSession.write(SHELL_LINE_POLL);
+            }
+        }
+    };
+
+    /** Write to the shell on behalf of the IME. */
+    void sendShellLineBytes(String bytes) {
+        if (mTermSession != null && bytes != null && !bytes.isEmpty()) mTermSession.write(bytes);
+    }
+
+    String getShellLineText() {
+        return mEmulator == null ? "" : mEmulator.getShellLine();
+    }
+
+    int getShellLineCursor() {
+        return mEmulator == null ? 0 : mEmulator.getShellLineCursor();
+    }
+
+    /**
+     * Ask the shell to report its line buffer shortly. Called after anything that may have changed
+     * it - IME edits, hardware keys, the extra-keys row - since the shell has no way to tell us on
+     * its own without wrapping every one of its key bindings.
+     */
+    void scheduleShellLinePoll() {
+        if (mEmulator == null || !mEmulator.isShellAtPrompt()) return;
+        removeCallbacks(mShellLinePollRunnable);
+        postDelayed(mShellLinePollRunnable, SHELL_LINE_POLL_DELAY_MS);
+    }
+
+    private InputMethodManager getInputMethodManager() {
+        return (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
+    }
+
+    /**
+     * Bring the mirror in line with what the shell last reported, and tell the IME. This
+     * notification is the thing whose absence makes keyboards lose track of the command line
+     * whenever the shell rewrites it - tab completion, history recall, accepting a suggestion.
+     */
+    private void syncShellLineMirror() {
+        if (mEmulator == null) return;
+
+        boolean valid = mEmulator.isShellLineValid();
+        if (valid != mShellLineWasValid) {
+            // The input type itself changes with validity, and that can only be renegotiated by
+            // restarting input; onCreateInputConnection() then re-seeds the mirror.
+            mShellLineWasValid = valid;
+            mShellLineSerialSeen = -1;
+            mShellInputConnection = null;
+            InputMethodManager imm = getInputMethodManager();
+            if (imm != null) imm.restartInput(this);
+            return;
+        }
+        if (!valid || mShellInputConnection == null) return;
+
+        long serial = mEmulator.getShellLineSerial();
+        if (serial == mShellLineSerialSeen) return;
+        mShellLineSerialSeen = serial;
+        if (mShellInputConnection.adoptShellLine(mEmulator.getShellLine(), mEmulator.getShellLineCursor(), false)) {
+            mShellInputConnection.notifyImeOfChange(getInputMethodManager());
+        }
+    }
+
     @Override
     public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
         // Ensure that inputType is only set if TerminalView is selected view with the keyboard and
         // an alternate view is not selected, like an EditText. This is necessary if an activity is
         // initially started with the alternate view or if activity is returned to from another app
         // and the alternate view was the one selected the last time.
+        if (mClient.isTerminalViewSelected() && mEmulator != null && mEmulator.isShellLineValid()) {
+            // An integrated shell is at a prompt and has told us what it is editing, so we can be
+            // an ordinary text field: gesture typing, autocorrect, cursor gestures and word-level
+            // deletion all work against the document served by TerminalInputConnection.
+            String line = mEmulator.getShellLine();
+            int cursor = mEmulator.getShellLineCursor();
+
+            outAttrs.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_NORMAL;
+            outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                // Commands are not prose; keep them out of the user's personal dictionary.
+                outAttrs.imeOptions |= EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
+            }
+            outAttrs.initialSelStart = cursor;
+            outAttrs.initialSelEnd = cursor;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                outAttrs.setInitialSurroundingText(line);
+            }
+
+            mShellInputConnection = new TerminalInputConnection(this);
+            mShellInputConnection.adoptShellLine(line, cursor, true);
+            mShellLineSerialSeen = mEmulator.getShellLineSerial();
+            mShellLineWasValid = true;
+            return mShellInputConnection;
+        }
+
+        mShellInputConnection = null;
+
         if (mClient.isTerminalViewSelected()) {
             if (mClient.shouldEnforceCharBasedInput()) {
                 // Some keyboards seems do not reset the internal state on TYPE_NULL.
@@ -456,6 +572,8 @@ public final class TerminalView extends View {
 
     public void onScreenUpdated(boolean skipScrolling) {
         if (mEmulator == null) return;
+
+        syncShellLineMirror();
 
         int rowsInHistory = mEmulator.getScreen().getActiveTranscriptRows();
         if (mTopRow < -rowsInHistory) mTopRow = -rowsInHistory;
@@ -905,6 +1023,7 @@ public final class TerminalView extends View {
 
             // If left alt, send escape before the code point to make e.g. Alt+B and Alt+F work in readline:
             mTermSession.writeCodePoint(altDown, codePoint);
+            scheduleShellLinePoll();
         }
     }
 
@@ -921,6 +1040,7 @@ public final class TerminalView extends View {
         String code = KeyHandler.getCode(keyCode, keyMod, term.isCursorKeysApplicationMode(), term.isKeypadApplicationMode());
         if (code == null) return false;
         mTermSession.write(code);
+        scheduleShellLinePoll();
         return true;
     }
 
