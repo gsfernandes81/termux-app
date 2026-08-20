@@ -84,10 +84,27 @@ android {
             storePassword 'xrj45yWGLbsO7W0v'
             keyPassword 'xrj45yWGLbsO7W0v'
         }
+
+        // Your own key. Every Termux plugin declares android:sharedUserId="com.termux", and
+        // Android refuses to install apps sharing a UID under different signatures - so the app
+        // and every plugin you use must be built with this same keystore.
+        // Supply via ~/.gradle/gradle.properties or the environment; never commit the keystore.
+        release {
+            def store = System.getenv("TERMUX_KEYSTORE") ?: project.findProperty("termuxKeystore")
+            if (store) {
+                storeFile file(store)
+                keyAlias System.getenv("TERMUX_KEY_ALIAS") ?: project.findProperty("termuxKeyAlias")
+                storePassword System.getenv("TERMUX_KEYSTORE_PASSWORD") ?: project.findProperty("termuxKeystorePassword")
+                keyPassword System.getenv("TERMUX_KEY_PASSWORD") ?: project.findProperty("termuxKeyPassword")
+            }
+        }
     }
 
     buildTypes {
         release {
+            if (System.getenv("TERMUX_KEYSTORE") || project.findProperty("termuxKeystore")) {
+                signingConfig signingConfigs.release
+            }
             minifyEnabled true
             shrinkResources false // Reproducible builds
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
