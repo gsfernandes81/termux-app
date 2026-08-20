@@ -86,11 +86,15 @@ public final class HarnessActivity extends Activity {
         }
 
         String home = getFilesDir().getAbsolutePath();
+        String version = BuildConfig.VERSION_NAME + "+" + BuildConfig.HARNESS_REVISION;
+        Log.i(LOG_TAG, "IME harness " + version + " starting");
         String[] env = {
             "TERM=xterm-256color",
             "HOME=" + home,
             "PATH=/system/bin",
             "LANG=en_US.UTF-8",
+            // The banner is printed by the shell script, so hand the version to it.
+            "HARNESS_VERSION=" + version,
         };
         // args is argv verbatim - the JNI passes it straight to execvp - so argv[0] is ours to
         // supply.

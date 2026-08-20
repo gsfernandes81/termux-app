@@ -2,21 +2,34 @@
 # fake-shell.sh - a minimal line editor that speaks the ime-sync protocol.
 #
 # This is NOT a shell. It exists so the IME harness can exercise the real TerminalView,
-# TerminalEmulator and TerminalInputConnection on a phone that has no Termux bootstrap
-# installed - Android always has /system/bin/sh, and nothing else is needed.
+# TerminalEmulator and TerminalInputConnection on a phone with no Termux bootstrap:
+# Android always has /system/bin/sh, and nothing else is needed.
 #
-# It implements just enough of fish for the keyboard to be tested against: insertion,
-# backspace, cursor movement, bracketed paste, and - the point of the exercise - three
-# ways for the line to be rewritten underneath the IME (history recall, tab completion,
-# accepting a suggestion).
+# Written for mksh, which is what /system/bin/sh is on Android.
 #
-# Written for mksh, which is what /system/bin/sh is on Android. Verified against mksh
-# R59: `IFS= read -r -N1` preserves space, CR, LF and ESC as distinct bytes.
+# PERFORMANCE NOTE, learned the hard way: nothing on the per-keystroke path may fork.
+# An earlier version called `x=$(ord "$c")` per byte and rebuilt the base64 report on
+# every edit - three forks per keystroke, which on a phone made the caret feel dead.
+# Byte classification is therefore done with `case` against $'..' literals, and the
+# report (which does fork, for base64) is emitted only when the terminal asks for it or
+# at a new prompt.
+
+ESC=$'\033'
+CR=$'\r'
+LF=$'\n'
+TAB=$'\t'
+DEL=$'\177'
+BS=$'\010'
+ETX=$'\003'
+SOH=$'\001'
+ENQ=$'\005'
 
 PROMPT='harness$ '
 BUF=''
 CUR=0
 HIST_INDEX=0
+# Echoed back in every report so the terminal can tell a fresh reply from a stale one.
+REPORT_ID=0
 
 set -A HIST -- \
     'echo alpha bravo charlie' \
@@ -26,33 +39,25 @@ set -A HIST -- \
 set -A WORDS -- \
     '--dry-run' '--no-edit' '--amend' '/data/data/com.termux/files/usr' 'hostname'
 
-ord() { printf '%d' "'$1"; }
-
 report() {
-    # OSC 7773 ; <cursor in code points> ; <base64 of the line> BEL
+    # OSC 7773 ; <id> ; <cursor in code points> ; <base64 of the line> BEL
     _b=$(printf '%s' "$BUF" | base64 | tr -d '\n')
-    printf '\033]7773;%s;%s\a' "$CUR" "$_b"
+    printf '\033]7773;%s;%s;%s\a' "$REPORT_ID" "$CUR" "$_b"
 }
 
 place_cursor() {
-    printf '\r'
-    _n=$(( ${#PROMPT} + CUR ))
-    # CSI C with a 0 argument still moves one column, so guard it.
-    [ "$_n" -gt 0 ] && printf '\033[%dC' "$_n"
+    # Absolute column (CHA), one sequence. Doing this as CR followed by CUF renders an
+    # intermediate frame with the caret at column 0, which reads as the caret flashing to
+    # the start of the line before landing.
+    printf '\033[%dG' $(( ${#PROMPT} + CUR + 1 ))
 }
 
 redraw() {
-    # Draw, then erase the tail - never erase then draw. Erase-first leaves a blank frame on
-    # screen for one refresh, which is what reads as the line flickering out and back on every
-    # single keystroke.
+    # Draw, then erase the tail. Erase-first leaves a blank frame on screen for a refresh,
+    # which reads as the text blinking out and back on every keystroke.
     printf '\r%s%s\033[K' "$PROMPT" "$BUF"
     place_cursor
 }
-
-sync_all() { redraw; report; }
-
-# A caret move changes no text, so repainting the line for one would flicker for nothing.
-sync_cursor() { place_cursor; report; }
 
 insert() {
     BUF="${BUF:0:CUR}$1${BUF:CUR}"
@@ -71,8 +76,7 @@ backspace() {
     fi
 }
 
-# Complete the word under the cursor from a canned list. Rewrites the line underneath
-# the IME, which is exactly the case stock Termux never tells the keyboard about.
+# Rewrites the line underneath the IME - the case stock Termux never reports.
 complete_word() {
     _head="${BUF:0:CUR}"
     _tail="${BUF:CUR}"
@@ -104,8 +108,6 @@ history_next() {
     fi
 }
 
-# The fish autosuggestion: if what you have typed is a prefix of something in history,
-# adopt the whole thing.
 accept_suggestion() {
     [ -n "$BUF" ] || return 0
     for _h in "${HIST[@]}"; do
@@ -118,42 +120,58 @@ accept_suggestion() {
 read_paste() {
     _txt=''
     while IFS= read -r -N1 _c; do
-        if [ "$(ord "$_c")" -eq 27 ]; then
-            # Consume the rest of ESC [ 2 0 1 ~
-            IFS= read -r -N1 _x; IFS= read -r -N1 _x; IFS= read -r -N1 _x
-            IFS= read -r -N1 _x; IFS= read -r -N1 _x
-            break
-        fi
+        case "$_c" in
+            "$ESC")
+                # Swallow the rest of ESC [ 2 0 1 ~
+                IFS= read -r -N1 _x; IFS= read -r -N1 _x; IFS= read -r -N1 _x
+                IFS= read -r -N1 _x; IFS= read -r -N1 _x
+                break
+                ;;
+        esac
         _txt="$_txt$_c"
     done
     insert "$_txt"
+}
+
+new_prompt() {
+    # Both sides reset their report id at a prompt, so they cannot drift apart.
+    REPORT_ID=0
+    printf '\033]133;A\a'
+    redraw
+    report
 }
 
 handle_csi() {
     _params=''
     _final=''
     while IFS= read -r -N1 _c; do
-        _cc=$(ord "$_c")
-        if [ "$_cc" -ge 64 ] && [ "$_cc" -le 126 ]; then _final="$_c"; break; fi
-        _params="$_params$_c"
+        case "$_c" in
+            [A-Za-z~]) _final="$_c"; break ;;
+            *) _params="$_params$_c" ;;
+        esac
     done
     case "$_params$_final" in
-        D)  [ "$CUR" -gt 0 ] && CUR=$(( CUR - 1 )); sync_cursor; return 0 ;;
-        C)  [ "$CUR" -lt "${#BUF}" ] && CUR=$(( CUR + 1 )); sync_cursor; return 0 ;;
-        H)  CUR=0; sync_cursor; return 0 ;;
-        F)  CUR=${#BUF}; sync_cursor; return 0 ;;
+        D)  [ "$CUR" -gt 0 ] && CUR=$(( CUR - 1 )); place_cursor; return 0 ;;
+        C)  [ "$CUR" -lt "${#BUF}" ] && CUR=$(( CUR + 1 )); place_cursor; return 0 ;;
+        H)  CUR=0; place_cursor; return 0 ;;
+        F)  CUR=${#BUF}; place_cursor; return 0 ;;
         A)  history_prev ;;
         B)  history_next ;;
         '3~')     [ "$CUR" -lt "${#BUF}" ] && BUF="${BUF:0:CUR}${BUF:$(( CUR + 1 ))}" ;;
         '200~')   read_paste ;;
-        '77;77~') report; return 0 ;;   # a bare query: do not repaint
         '77;81~') BUF=''; CUR=0 ;;
         '77;78~') complete_word ;;
         '77;79~') history_prev ;;
         '77;80~') accept_suggestion ;;
+        '77;77;'*)
+            # A query: adopt the id it carries and answer. No repaint - nothing changed.
+            REPORT_ID="${_params#77;77;}"
+            report
+            return 0
+            ;;
         *) return 0 ;;
     esac
-    sync_all
+    redraw
 }
 
 execute() {
@@ -163,30 +181,29 @@ execute() {
     BUF=''
     CUR=0
     HIST_INDEX=0
-    printf '\033]133;A\a'
-    sync_all
+    new_prompt
 }
 
 # Raw mode: this program does its own line editing, so the pty must not do any.
 stty raw -echo 2>/dev/null
 
 printf '\033[2J\033[H'
-printf 'IME harness - not a real shell.\r\n'
-printf 'Try: type, swipe a word, hold space to move the caret, press UP or TAB\r\n'
-printf 'and then edit what appears.\r\n\r\n'
-printf '\033]133;A\a'
-sync_all
+printf 'IME harness %s\r\n' "${HARNESS_VERSION:-unknown}"
+printf 'Not a real shell - a line editor for testing soft keyboards.\r\n'
+printf 'Try: type fast, swipe a word, hold space to move the caret,\r\n'
+printf 'press UP or TAB, then edit what appears.\r\n\r\n'
+new_prompt
 
 while IFS= read -r -N1 ch; do
-    code=$(ord "$ch")
-    case "$code" in
-        27) IFS= read -r -N1 c2; [ "$c2" = '[' ] && handle_csi ;;
-        13|10)  execute ;;
-        9)      complete_word; sync_all ;;
-        127|8)  backspace; sync_all ;;
-        3)      BUF=''; CUR=0; sync_all ;;
-        1)      CUR=0; sync_cursor ;;
-        5)      CUR=${#BUF}; sync_cursor ;;
-        *)      if [ "$code" -ge 32 ]; then insert "$ch"; sync_all; fi ;;
+    case "$ch" in
+        "$ESC")        IFS= read -r -N1 c2; [ "$c2" = '[' ] && handle_csi ;;
+        "$CR"|"$LF")   execute ;;
+        "$TAB")        complete_word; redraw ;;
+        "$DEL"|"$BS")  backspace; redraw ;;
+        "$ETX")        BUF=''; CUR=0; redraw ;;
+        "$SOH")        CUR=0; place_cursor ;;
+        "$ENQ")        CUR=${#BUF}; place_cursor ;;
+        [[:cntrl:]])   : ;;
+        *)             insert "$ch"; redraw ;;
     esac
 done

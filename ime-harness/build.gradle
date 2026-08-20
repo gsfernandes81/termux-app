@@ -6,6 +6,21 @@
 // TerminalInputConnection against /system/bin/sh, which every Android device has.
 apply plugin: 'com.android.application'
 
+// Stamp each build with a revision so a screenshot or a bug report names exactly which APK it
+// came from - the harness is iterated on quickly and "which build is that" is otherwise guesswork.
+def harnessRevision = {
+    def fromCi = System.getenv("GITHUB_SHA")
+    if (fromCi) return fromCi.take(7)
+    try {
+        def proc = ["git", "rev-parse", "--short", "HEAD"].execute(null, rootDir)
+        proc.waitFor()
+        def out = proc.in.text.trim()
+        return out ?: "unknown"
+    } catch (Exception ignored) {
+        return "unknown"
+    }
+}()
+
 android {
     namespace "com.termux.imeharness"
     compileSdkVersion project.properties.compileSdkVersion.toInteger()
@@ -16,6 +31,7 @@ android {
         targetSdkVersion project.properties.targetSdkVersion.toInteger()
         versionCode 1
         versionName "1.0"
+        buildConfigField "String", "HARNESS_REVISION", '"' + harnessRevision + '"'
     }
 
     signingConfigs {
@@ -39,6 +55,10 @@ android {
             signingConfig signingConfigs.harness
             minifyEnabled false
         }
+    }
+
+    buildFeatures {
+        buildConfig true
     }
 
     compileOptions {

@@ -356,6 +356,12 @@ public final class TerminalEmulator {
     private boolean mShellLineReported;
     /** Bumped on every change, so a view can notice one without comparing strings. */
     private long mShellLineSerial;
+    /**
+     * The id the shell echoed in its last report. The terminal stamps each query with one so it
+     * can tell a reply describing the line as it is now from one describing it as it was before
+     * keystrokes that are still in flight.
+     */
+    private int mShellLineReportId;
 
     public String getShellLine() {
         return mShellLine;
@@ -367,6 +373,10 @@ public final class TerminalEmulator {
 
     public long getShellLineSerial() {
         return mShellLineSerial;
+    }
+
+    public int getShellLineReportId() {
+        return mShellLineReportId;
     }
 
     /**
@@ -388,20 +398,24 @@ public final class TerminalEmulator {
         return isShellAtPrompt() && mShellLineReported;
     }
 
-    /** Parse "<cursorInCodePoints>;<base64 of the line>". */
+    /** Parse "<id>;<cursorInCodePoints>;<base64 of the line>". */
     private void setShellLine(String parameter) {
-        int separator = parameter.indexOf(';');
-        if (separator < 0) return;
+        int firstSeparator = parameter.indexOf(';');
+        if (firstSeparator < 0) return;
+        int secondSeparator = parameter.indexOf(';', firstSeparator + 1);
+        if (secondSeparator < 0) return;
+        int reportId;
         int cursorInCodePoints;
         try {
-            cursorInCodePoints = Integer.parseInt(parameter.substring(0, separator));
+            reportId = Integer.parseInt(parameter.substring(0, firstSeparator));
+            cursorInCodePoints = Integer.parseInt(parameter.substring(firstSeparator + 1, secondSeparator));
         } catch (NumberFormatException e) {
-            Logger.logError(mClient, LOG_TAG, "OSC 7773 with unparseable cursor");
+            Logger.logError(mClient, LOG_TAG, "OSC 7773 with unparseable id or cursor");
             return;
         }
         String line;
         try {
-            line = new String(Base64.decode(parameter.substring(separator + 1), 0), StandardCharsets.UTF_8);
+            line = new String(Base64.decode(parameter.substring(secondSeparator + 1), 0), StandardCharsets.UTF_8);
         } catch (Exception e) {
             Logger.logError(mClient, LOG_TAG, "OSC 7773 with undecodable line");
             return;
@@ -419,6 +433,7 @@ public final class TerminalEmulator {
 
         mShellLine = line;
         mShellLineCursor = cursor;
+        mShellLineReportId = reportId;
         mShellLineReported = true;
         mShellLineSerial++;
     }
@@ -445,6 +460,7 @@ public final class TerminalEmulator {
         mShellLineReported = false;
         mShellLine = "";
         mShellLineCursor = 0;
+        mShellLineReportId = 0;
         mShellLineSerial++;
     }
 
@@ -2224,7 +2240,7 @@ public final class TerminalEmulator {
                 setShellIntegrationMark(textParameter);
                 break;
             case 7773:
-                // Private: "7773;<cursorInCodePoints>;<base64 of the line>". The shell reporting
+                // Private: "7773;<id>;<cursorInCodePoints>;<base64 of the line>". The shell reporting
                 // its line-editor buffer, so soft keyboards can be given a real document to edit.
                 // Base64 keeps ';' and newlines in the command line from breaking the parse.
                 setShellLine(textParameter);

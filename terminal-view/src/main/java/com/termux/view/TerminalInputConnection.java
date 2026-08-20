@@ -105,7 +105,15 @@ final class TerminalInputConnection extends BaseInputConnection {
     /** Push the current mirror at the IME. This is the notification Termux never used to send. */
     void notifyImeOfChange(InputMethodManager imm) {
         if (imm == null) return;
-        imm.updateSelection(mView, mCursor, mCursor, mComposingStart, mComposingEnd);
+        int cursor = clamp(mCursor, 0, mText.length());
+        // Never report a composing run that no longer fits the text: an IME told its candidate
+        // region sits past the end of the document is being handed a contradiction.
+        int composingStart = mComposingStart;
+        int composingEnd = mComposingEnd;
+        if (composingStart < 0 || composingEnd > mText.length() || composingStart > composingEnd) {
+            composingStart = composingEnd = -1;
+        }
+        imm.updateSelection(mView, cursor, cursor, composingStart, composingEnd);
         if (mMonitorExtracted) {
             imm.updateExtractedText(mView, mExtractedToken, buildExtractedText());
         }
@@ -113,16 +121,25 @@ final class TerminalInputConnection extends BaseInputConnection {
 
     /* ------------------------------------------------------------------------ reading the text */
 
+    // The IME marshals whatever these return across a binder into its own process. Hand back
+    // plain Strings rather than slices of the SpannableStringBuilder: a Spanned carrying spans an
+    // IME does not expect is a documented way to crash the keyboard rather than this app, and the
+    // mirror has no styling worth preserving anyway.
+
     @Override
     public CharSequence getTextBeforeCursor(int length, int flags) {
         if (length < 0) return null;
-        return mText.subSequence(Math.max(0, mCursor - length), mCursor);
+        int start = clamp(mCursor - length, 0, mText.length());
+        int end = clamp(mCursor, start, mText.length());
+        return mText.subSequence(start, end).toString();
     }
 
     @Override
     public CharSequence getTextAfterCursor(int length, int flags) {
         if (length < 0) return null;
-        return mText.subSequence(mCursor, Math.min(mText.length(), mCursor + length));
+        int start = clamp(mCursor, 0, mText.length());
+        int end = clamp(mCursor + length, start, mText.length());
+        return mText.subSequence(start, end).toString();
     }
 
     @Override
@@ -136,9 +153,17 @@ final class TerminalInputConnection extends BaseInputConnection {
     @Override
     public SurroundingText getSurroundingText(int beforeLength, int afterLength, int flags) {
         if (beforeLength < 0 || afterLength < 0) return null;
-        int start = Math.max(0, mCursor - beforeLength);
-        int end = Math.min(mText.length(), mCursor + afterLength);
-        return new SurroundingText(mText.subSequence(start, end), mCursor - start, mCursor - start, start);
+        int start = clamp(mCursor - beforeLength, 0, mText.length());
+        int end = clamp(mCursor + afterLength, start, mText.length());
+        int relativeCursor = clamp(mCursor - start, 0, end - start);
+        // The SurroundingText constructor rejects a selection outside the text it is given, so
+        // build it defensively; returning null just means the IME falls back to the getText* pair.
+        try {
+            return new SurroundingText(mText.subSequence(start, end).toString(),
+                relativeCursor, relativeCursor, start);
+        } catch (RuntimeException e) {
+            return null;
+        }
     }
 
     @Override
@@ -153,12 +178,13 @@ final class TerminalInputConnection extends BaseInputConnection {
 
     private ExtractedText buildExtractedText() {
         ExtractedText extracted = new ExtractedText();
-        extracted.text = mText.subSequence(0, mText.length());
+        extracted.text = mText.toString();
         extracted.startOffset = 0;
         extracted.partialStartOffset = -1;
         extracted.partialEndOffset = -1;
-        extracted.selectionStart = mCursor;
-        extracted.selectionEnd = mCursor;
+        int cursor = clamp(mCursor, 0, mText.length());
+        extracted.selectionStart = cursor;
+        extracted.selectionEnd = cursor;
         extracted.flags = ExtractedText.FLAG_SINGLE_LINE;
         return extracted;
     }

@@ -306,8 +306,12 @@ public final class TerminalView extends View {
 
     /* ---- Shell line mirror: lets soft keyboards treat the command line as a text field ------ */
 
-    /** Asks an integrated shell to report its line buffer now. Bound in {@code ime-sync.fish}. */
-    static final String SHELL_LINE_POLL = "\033[77;77~";
+    /**
+     * Asks an integrated shell to report its line buffer now, stamped with an id it echoes back.
+     * A small rotating set of ids is enough to tell a fresh reply from a stale one, and keeps the
+     * shell side to a fixed number of key bindings.
+     */
+    private static final int SHELL_LINE_POLL_IDS = 8;
     /** Asks an integrated shell to empty its line buffer. Bound in {@code ime-sync.fish}. */
     static final String SHELL_LINE_CLEAR = "\033[77;81~";
 
@@ -329,6 +333,7 @@ public final class TerminalView extends View {
      * be ignored or it would undo them.
      */
     private boolean mShellWritesPending;
+    private int mShellPollId;
 
     private final Runnable mShellLinePollRunnable = new Runnable() {
         @Override
@@ -336,7 +341,8 @@ public final class TerminalView extends View {
             // Gated on the prompt: with no integration, or while a command is running, these bytes
             // would land in a foreground program as garbage.
             if (mEmulator != null && mTermSession != null && mEmulator.isShellAtPrompt()) {
-                mTermSession.write(SHELL_LINE_POLL);
+                mShellPollId = (mShellPollId + 1) % SHELL_LINE_POLL_IDS;
+                mTermSession.write("\033[77;77;" + mShellPollId + "~");
                 // Written after every pending byte, so the reply describes all of them.
                 mShellWritesPending = false;
             }
@@ -386,6 +392,8 @@ public final class TerminalView extends View {
             // restarting input; onCreateInputConnection() then re-seeds the mirror.
             mShellLineWasValid = valid;
             mShellLineSerialSeen = -1;
+            // Both sides reset their id at a prompt boundary so they cannot drift apart.
+            mShellPollId = 0;
             mShellInputConnection = null;
             InputMethodManager imm = getInputMethodManager();
             if (imm != null) imm.restartInput(this);
@@ -394,6 +402,9 @@ public final class TerminalView extends View {
         if (!valid || mShellInputConnection == null) return;
 
         if (mShellWritesPending) return;
+        // Ignore a reply to a poll older than the last one we sent: it describes the line before
+        // keystrokes that have since gone out, and adopting it would re-send them.
+        if (mEmulator.getShellLineReportId() != mShellPollId) return;
 
         long serial = mEmulator.getShellLineSerial();
         if (serial == mShellLineSerialSeen) return;
