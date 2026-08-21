@@ -344,6 +344,138 @@ public final class TerminalEmulator {
         setCursorBlinkState(true);
     }
 
+    /* ---- Shell line-editor mirror, fed by OSC 7773 and OSC 133 (see ime-sync.fish) ---------- */
+
+    /** The shell's line-editor buffer as last reported, or "" if it has not reported one. */
+    private String mShellLine = "";
+    /** Cursor offset into {@link #mShellLine}, as a Java string index (not code points). */
+    private int mShellLineCursor;
+    /** Whether a prompt is displayed and no foreground command has taken over since. */
+    private boolean mShellAtPrompt;
+    /** Whether a line has been reported since the current prompt began. */
+    private boolean mShellLineReported;
+    /** Bumped on every change, so a view can notice one without comparing strings. */
+    private long mShellLineSerial;
+    /**
+     * The id the shell echoed in its last report. The terminal stamps each query with one so it
+     * can tell a reply describing the line as it is now from one describing it as it was before
+     * keystrokes that are still in flight.
+     */
+    private int mShellLineReportId;
+    /**
+     * Incremented every time a prompt begins. The session hands us a whole pty read at once, so
+     * the marks ending one command and starting the next can arrive in the same batch as the next
+     * prompt's report; a view watching for the mirror's validity to change would see no change at
+     * all. A counter is observable regardless of batching.
+     */
+    private int mShellPromptGeneration;
+
+    public String getShellLine() {
+        return mShellLine;
+    }
+
+    public int getShellLineCursor() {
+        return mShellLineCursor;
+    }
+
+    public long getShellLineSerial() {
+        return mShellLineSerial;
+    }
+
+    public int getShellLineReportId() {
+        return mShellLineReportId;
+    }
+
+    public int getShellPromptGeneration() {
+        return mShellPromptGeneration;
+    }
+
+    /**
+     * Whether the shell is sitting at a prompt, so it is safe to write query sequences to it. True
+     * between OSC 133;A and OSC 133;C.
+     */
+    public boolean isShellAtPrompt() {
+        return mShellAtPrompt && !isAlternateBufferActive();
+    }
+
+    /**
+     * Whether {@link #getShellLine()} can be trusted as a mirror of what the user is editing.
+     *
+     * <p>False for everything that is not an integrated shell at a prompt: a foreground program,
+     * the alternate screen, an ssh session without the integration installed, a password prompt.
+     * Callers must fall back to character-based input whenever this is false.
+     */
+    public boolean isShellLineValid() {
+        return isShellAtPrompt() && mShellLineReported;
+    }
+
+    /** Parse "<id>;<cursorInCodePoints>;<base64 of the line>". */
+    private void setShellLine(String parameter) {
+        int firstSeparator = parameter.indexOf(';');
+        if (firstSeparator < 0) return;
+        int secondSeparator = parameter.indexOf(';', firstSeparator + 1);
+        if (secondSeparator < 0) return;
+        int reportId;
+        int cursorInCodePoints;
+        try {
+            reportId = Integer.parseInt(parameter.substring(0, firstSeparator));
+            cursorInCodePoints = Integer.parseInt(parameter.substring(firstSeparator + 1, secondSeparator));
+        } catch (NumberFormatException e) {
+            Logger.logError(mClient, LOG_TAG, "OSC 7773 with unparseable id or cursor");
+            return;
+        }
+        String line;
+        try {
+            line = new String(Base64.decode(parameter.substring(secondSeparator + 1), 0), StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            Logger.logError(mClient, LOG_TAG, "OSC 7773 with undecodable line");
+            return;
+        }
+
+        // The shell counts the cursor in code points; a Java string indexes UTF-16 units. These
+        // agree for ASCII and diverge the moment an emoji or an astral-plane character appears.
+        int cursor;
+        try {
+            int codePoints = line.codePointCount(0, line.length());
+            cursor = line.offsetByCodePoints(0, Math.max(0, Math.min(cursorInCodePoints, codePoints)));
+        } catch (IndexOutOfBoundsException e) {
+            cursor = line.length();
+        }
+
+        mShellLine = line;
+        mShellLineCursor = cursor;
+        mShellLineReportId = reportId;
+        mShellLineReported = true;
+        mShellLineSerial++;
+    }
+
+    private void setShellIntegrationMark(String parameter) {
+        char kind = parameter.isEmpty() ? 0 : parameter.charAt(0);
+        switch (kind) {
+            case 'A': // Prompt start: a line editor is about to take input.
+                mShellPromptGeneration++;
+                mShellAtPrompt = true;
+                mShellLineReported = false;
+                mShellLineSerial++;
+                break;
+            case 'C': // Command output begins: a foreground program owns the terminal now.
+            case 'D': // Command finished.
+                resetShellLine();
+                break;
+            default:
+                break;
+        }
+    }
+
+    private void resetShellLine() {
+        mShellAtPrompt = false;
+        mShellLineReported = false;
+        mShellLine = "";
+        mShellLineCursor = 0;
+        mShellLineReportId = 0;
+        mShellLineSerial++;
+    }
+
     public TerminalBuffer getScreen() {
         return mScreen;
     }
@@ -2113,6 +2245,18 @@ public final class TerminalEmulator {
                     Logger.logError(mClient, LOG_TAG, "OSC Manipulate selection, invalid string '" + textParameter + "");
                 }
                 break;
+            case 133:
+                // Shell integration marks (FinalTerm/iTerm2 convention). We only care whether a
+                // line editor currently owns the terminal, which decides whether the IME may be
+                // shown a text document at all.
+                setShellIntegrationMark(textParameter);
+                break;
+            case 7773:
+                // Private: "7773;<id>;<cursorInCodePoints>;<base64 of the line>". The shell reporting
+                // its line-editor buffer, so soft keyboards can be given a real document to edit.
+                // Base64 keeps ';' and newlines in the command line from breaking the parse.
+                setShellLine(textParameter);
+                break;
             case 104:
                 // "104;$c" → Reset Color Number $c. It is reset to the color specified by the corresponding X
                 // resource. Any number of c parameters may be given. These parameters correspond to the ANSI colors 0-7,
@@ -2537,6 +2681,7 @@ public final class TerminalEmulator {
     /** Reset terminal state so user can interact with it regardless of present state. */
     public void reset() {
         setCursorStyle();
+        resetShellLine();
         mArgIndex = 0;
         mContinueSequence = false;
         mEscapeState = ESC_NONE;
