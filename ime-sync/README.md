@@ -36,9 +36,9 @@ OSC 133 prompt marks, and binds the private CSI commands, works. Clients:
 
 | Shell | State | Notes |
 |---|---|---|
-| fish | `ime-sync.fish` | Reports on query and at each prompt. Mirror is stale inside the history pager. |
+| fish | `ime-sync.fish` | Reports on query and at each prompt. Inside the history pager queries go unanswered, so the terminal withdraws trust until it exits. |
 | zsh  | `ime-sync.zsh`  | Best supported. `zle-line-pre-redraw` reports every buffer change, so no polling and no stale window - including during incremental search. |
-| bash | `ime-sync.bash` | Prototype. Works via `bind -x` + `READLINE_LINE`, but CTRL-R's search loop does not dispatch bindings, so the mirror goes stale there. Needs terminal-side invalidation on an unanswered query first. |
+| bash | `ime-sync.bash` | Works via `bind -x` + `READLINE_LINE`. CTRL-R's search loop does not dispatch bindings, so queries go unanswered during a search; the terminal times out and drops to plain character input for the duration rather than trusting a frozen mirror. |
 
 ## Safety
 
@@ -50,3 +50,15 @@ quietly - the sequence is unbound, and both fish and readline paste its literal
 characters into the user's command line.
 
 For the same reason a client must install its bindings *before* it first reports.
+
+## Trust
+
+The terminal believes a report only when it answers the most recent query and nothing has been
+written since that query went out, and it stops believing the mirror entirely when a query goes
+unanswered. That last rule matters more than it sounds: edits are replayed as keystrokes computed
+against what the terminal believes the shell holds, so a mirror that silently freezes produces
+*wrong* keystrokes rather than none. Three real cases reach it - bash during CTRL-R, fish inside
+its history pager, and any line whose reply exceeds the terminal's OSC length limit.
+
+The rules live in `ShellLineMirrorState`, which has no Android dependencies and is unit tested on
+the JVM against the failures that produced them.

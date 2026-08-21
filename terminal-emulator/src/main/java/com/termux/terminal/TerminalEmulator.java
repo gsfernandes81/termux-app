@@ -362,6 +362,13 @@ public final class TerminalEmulator {
      * keystrokes that are still in flight.
      */
     private int mShellLineReportId;
+    /**
+     * Incremented every time a prompt begins. The session hands us a whole pty read at once, so
+     * the marks ending one command and starting the next can arrive in the same batch as the next
+     * prompt's report; a view watching for the mirror's validity to change would see no change at
+     * all. A counter is observable regardless of batching.
+     */
+    private int mShellPromptGeneration;
 
     public String getShellLine() {
         return mShellLine;
@@ -377,6 +384,10 @@ public final class TerminalEmulator {
 
     public int getShellLineReportId() {
         return mShellLineReportId;
+    }
+
+    public int getShellPromptGeneration() {
+        return mShellPromptGeneration;
     }
 
     /**
@@ -442,6 +453,7 @@ public final class TerminalEmulator {
         char kind = parameter.isEmpty() ? 0 : parameter.charAt(0);
         switch (kind) {
             case 'A': // Prompt start: a line editor is about to take input.
+                mShellPromptGeneration++;
                 mShellAtPrompt = true;
                 mShellLineReported = false;
                 mShellLineSerial++;

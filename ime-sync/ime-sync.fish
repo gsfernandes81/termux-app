@@ -34,7 +34,11 @@ function __ime_sync --description 'report fish line editor state to the terminal
     # base64 so that ';', newlines and ESC in a command line cannot break the parse.
     # printf '%s' (not echo) to avoid a trailing newline inside the payload; base64
     # line-wraps by default and `-w0` is not portable, so unwrap by hand.
-    set -l payload (printf '%s' (commandline) | base64 | string join '')
+    # `(commandline)` splits on newlines and printf then concatenates the pieces with nothing
+    # between them, so a multi-line buffer was reported one character short with its newline gone -
+    # while `commandline -C` still counted the cursor over the real buffer, putting every
+    # subsequent diff against a line the shell does not have. `string collect` keeps it intact.
+    set -l payload (printf '%s' (commandline | string collect) | base64 | string join '')
     printf '\e]7773;%s;%s;%s\a' $id (commandline -C) $payload
 end
 

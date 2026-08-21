@@ -12,7 +12,12 @@ __ime_report() {
 }
 
 __ime_pre_redraw() { __ime_report }
-zle -N zle-line-pre-redraw __ime_pre_redraw
+# add-zle-hook-widget, NOT `zle -N zle-line-pre-redraw`. That is a single global widget name and
+# it is exactly what zsh-syntax-highlighting and zsh-autosuggestions install into; whichever is
+# defined last silently replaces the other, so either the mirror stops reporting or the user's
+# highlighting dies. The hook mechanism chains instead of replacing.
+autoload -Uz add-zle-hook-widget
+add-zle-hook-widget zle-line-pre-redraw __ime_pre_redraw
 
 # Answering a query is still supported so the terminal can confirm the shell is listening.
 __ime_query() {

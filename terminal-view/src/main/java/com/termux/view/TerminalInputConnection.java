@@ -71,9 +71,31 @@ final class TerminalInputConnection extends BaseInputConnection {
     private String mPendingLine = "";
     private int mPendingCursor;
 
+    /**
+     * Cleared when the IME session ends. The framework can keep dispatching to a connection after
+     * the view has moved on, so this object has to know it is finished.
+     */
+    private boolean mClosed;
+
     TerminalInputConnection(TerminalView view) {
         super(view, true);
         mView = view;
+    }
+
+    @Override
+    public void closeConnection() {
+        mClosed = true;
+        super.closeConnection();
+    }
+
+    /**
+     * Whether it is still safe to write to the shell. Checked before every write rather than
+     * relying on the view having dropped its reference: an unbound escape sequence is pasted into
+     * the command line as literal text by both fish and readline, so writing to a shell that has
+     * stopped listening - because a command started, or the session changed - corrupts input.
+     */
+    private boolean canWriteToShell() {
+        return !mClosed && mView.isShellLineMirrorActive(this);
     }
 
     /* ---------------------------------------------------------------- incoming, from the shell */
@@ -242,7 +264,7 @@ final class TerminalInputConnection extends BaseInputConnection {
             mCursor = start + head.length();
             mComposingStart = mComposingEnd = -1;
             pushToShell();
-            mView.sendShellLineBytes("\r");
+            if (canWriteToShell()) mView.sendShellLineBytes("\r");
             return;
         }
 
@@ -263,10 +285,17 @@ final class TerminalInputConnection extends BaseInputConnection {
         int start = Math.max(0, mCursor - beforeLength);
         int end = Math.min(mText.length(), mCursor + afterLength);
         if (start == end) return true;
+        boolean hadComposing = mComposingStart >= 0;
         mText.delete(start, end);
         mCursor = start;
         mComposingStart = mComposingEnd = -1;
         pushToShell();
+        if (hadComposing) {
+            // The composing run is gone. An IME that still believes one exists treats its next
+            // setComposingText as a replacement of a range that is no longer there, which inserts
+            // the corrected word instead of replacing the original: "hello" becomes "hellhelloo".
+            notifyImeOfChange(mView.getInputMethodManager());
+        }
         return true;
     }
 
@@ -291,7 +320,9 @@ final class TerminalInputConnection extends BaseInputConnection {
 
     @Override
     public boolean performEditorAction(int editorAction) {
+        if (!canWriteToShell()) return false;
         mView.sendShellLineBytes("\r");
+        mView.scheduleShellLinePoll();
         return true;
     }
 
@@ -317,6 +348,8 @@ final class TerminalInputConnection extends BaseInputConnection {
      * whole, which is always correct.
      */
     private void pushToShell() {
+        if (!canWriteToShell()) return;
+
         String shell = mPendingLine;
         int shellCursor = mPendingCursor;
         String target = mText.toString();
@@ -324,8 +357,10 @@ final class TerminalInputConnection extends BaseInputConnection {
         // Where the shell's caret will sit once the keystrokes below have landed. Tracking this
         // rather than assuming end-of-line is what makes a bare cursor move emit the right number
         // of arrows instead of walking from the wrong origin.
+        String caretText = target;
         int caretAfter;
         if (target.equals(shell)) {
+            caretText = shell;
             caretAfter = shellCursor;
         } else {
             boolean caretAtEnd = shellCursor == shell.length();
@@ -334,8 +369,11 @@ final class TerminalInputConnection extends BaseInputConnection {
                 // Typing, or a gesture-typed word landing at the end of the line.
                 mView.sendShellLineBytes(target.substring(shell.length()));
             } else if (caretAtEnd && shell.startsWith(target)) {
-                // Backspacing from the end.
-                mView.sendShellLineBytes(repeat(DEL, shell.length() - target.length()));
+                // Backspacing from the end. One DEL per code point, not per UTF-16 unit: on
+                // "ab<emoji>" a single backspace counted in units sends two DELs and takes the
+                // emoji and the "b" with it.
+                mView.sendShellLineBytes(
+                    repeat(DEL, Character.codePointCount(shell, target.length(), shell.length())));
             } else {
                 // General case: an edit in the middle, or a word swapped for another. Clearing via
                 // our own bound sequence rather than Ctrl-A/Ctrl-K stays exact for multi-line
@@ -348,7 +386,7 @@ final class TerminalInputConnection extends BaseInputConnection {
             }
             caretAfter = target.length();
         }
-        mView.sendShellLineBytes(arrows(mCursor - caretAfter));
+        mView.sendShellLineBytes(arrowsBetween(caretText, caretAfter, mCursor));
         mPendingLine = target;
         mPendingCursor = mCursor;
         mView.scheduleShellLinePoll();
@@ -362,9 +400,20 @@ final class TerminalInputConnection extends BaseInputConnection {
         return true;
     }
 
-    private static String arrows(int delta) {
-        if (delta == 0) return "";
-        return repeat(delta > 0 ? CURSOR_RIGHT : CURSOR_LEFT, Math.abs(delta));
+    /**
+     * Arrow keys to walk the shell's caret from one offset to another within {@code text}.
+     *
+     * <p>Counted in code points, because that is what the shell moves by. Java indexes UTF-16, so
+     * on a line containing an emoji anywhere before the caret a count of units is one too many per
+     * astral character, and the caret lands somewhere the user did not tap - after which every
+     * edit is applied at the wrong offset.
+     */
+    private static String arrowsBetween(CharSequence text, int fromOffset, int toOffset) {
+        if (fromOffset == toOffset) return "";
+        int lo = Math.min(fromOffset, toOffset);
+        int hi = Math.max(fromOffset, toOffset);
+        int steps = Character.codePointCount(text, lo, hi);
+        return repeat(toOffset > fromOffset ? CURSOR_RIGHT : CURSOR_LEFT, steps);
     }
 
     private static String repeat(String s, int count) {

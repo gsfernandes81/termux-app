@@ -292,6 +292,10 @@ public final class TerminalView extends View {
         if (session == mTermSession) return false;
         mTopRow = 0;
 
+        // Everything about the mirror belongs to the session that is going away: a connection the
+        // IME still holds would otherwise write the old session's line into the new one.
+        resetShellLineMirror();
+
         mTermSession = session;
         mEmulator = null;
         mCombiningAccent = 0;
@@ -311,7 +315,13 @@ public final class TerminalView extends View {
      * A small rotating set of ids is enough to tell a fresh reply from a stale one, and keeps the
      * shell side to a fixed number of key bindings.
      */
-    private static final int SHELL_LINE_POLL_IDS = 8;
+    /**
+     * How long to wait for a reply before withdrawing trust in the mirror. Generous enough not to
+     * fire on a loaded device, short enough that a shell which has stopped answering - bash during
+     * CTRL-R, fish inside its history pager - does not leave the keyboard editing a frozen
+     * document for long.
+     */
+    private static final long SHELL_LINE_QUERY_TIMEOUT_MS = 500;
     /** Asks an integrated shell to empty its line buffer. Bound in {@code ime-sync.fish}. */
     static final String SHELL_LINE_CLEAR = "\033[77;81~";
 
@@ -325,15 +335,8 @@ public final class TerminalView extends View {
     /** Non-null only while an integrated shell is at a prompt. */
     private TerminalInputConnection mShellInputConnection;
     private long mShellLineSerialSeen = -1;
-    private boolean mShellLineWasValid;
-    /**
-     * Whether we have written to the shell since the last poll went out. The pty is a FIFO and the
-     * shell processes it in order, so a report that arrives with this false necessarily reflects
-     * everything we have sent; with it true, the report predates writes still in flight and must
-     * be ignored or it would undo them.
-     */
-    private boolean mShellWritesPending;
-    private int mShellPollId;
+    private boolean mShellMirrorActive;
+    private final ShellLineMirrorState mShellMirrorState = new ShellLineMirrorState();
 
     private final Runnable mShellLinePollRunnable = new Runnable() {
         @Override
@@ -341,13 +344,46 @@ public final class TerminalView extends View {
             // Gated on the prompt: with no integration, or while a command is running, these bytes
             // would land in a foreground program as garbage.
             if (mEmulator != null && mTermSession != null && mEmulator.isShellLineValid()) {
-                mShellPollId = (mShellPollId + 1) % SHELL_LINE_POLL_IDS;
-                mTermSession.write("\033[77;77;" + mShellPollId + "~");
-                // Written after every pending byte, so the reply describes all of them.
-                mShellWritesPending = false;
+                mTermSession.write("\033[77;77;" + mShellMirrorState.nextQueryId() + "~");
+                removeCallbacks(mShellLineQueryTimeoutRunnable);
+                postDelayed(mShellLineQueryTimeoutRunnable, SHELL_LINE_QUERY_TIMEOUT_MS);
             }
         }
     };
+
+    private final Runnable mShellLineQueryTimeoutRunnable = new Runnable() {
+        @Override
+        public void run() {
+            // The shell is at a prompt but has stopped answering, so the mirror is frozen at
+            // whatever it last said. Stop believing it: a stale mirror makes the terminal replay
+            // edits as keystrokes computed against a line the shell does not have, which corrupts
+            // input rather than merely doing nothing.
+            mShellMirrorState.noteQueryTimedOut();
+            syncShellLineMirror();
+        }
+    };
+
+    /** Forget the mirror entirely - a different session, or the view going away. */
+    private void resetShellLineMirror() {
+        removeCallbacks(mShellLinePollRunnable);
+        removeCallbacks(mShellLineQueryTimeoutRunnable);
+        mShellMirrorState.reset();
+        mShellInputConnection = null;
+        mShellMirrorActive = false;
+        mShellLineSerialSeen = -1;
+    }
+
+    /**
+     * Whether {@code connection} may still speak to the shell. Nulling the view's reference and
+     * restarting input does not disarm a connection: the framework holds its own reference and
+     * keeps dispatching to it until the IME session is torn down, which is an asynchronous binder
+     * round trip away. Without this check an edit already in flight when a command starts writes
+     * our private sequences into that command's stdin.
+     */
+    boolean isShellLineMirrorActive(TerminalInputConnection connection) {
+        return connection == mShellInputConnection && mShellMirrorActive
+            && mEmulator != null && mEmulator.isShellLineValid() && mShellMirrorState.isTrusted();
+    }
 
     /** Write to the shell on behalf of the IME. */
     void sendShellLineBytes(String bytes) {
@@ -374,12 +410,12 @@ public final class TerminalView extends View {
         // and writing a query at it does not fail quietly - the escape sequence is unbound, so
         // readline and fish both paste its literal characters into the user's command line.
         if (mEmulator == null || !mEmulator.isShellLineValid()) return;
-        mShellWritesPending = true;
+        mShellMirrorState.noteWrite();
         removeCallbacks(mShellLinePollRunnable);
         postDelayed(mShellLinePollRunnable, SHELL_LINE_POLL_DELAY_MS);
     }
 
-    private InputMethodManager getInputMethodManager() {
+    InputMethodManager getInputMethodManager() {
         return (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
     }
 
@@ -391,29 +427,33 @@ public final class TerminalView extends View {
     private void syncShellLineMirror() {
         if (mEmulator == null) return;
 
-        boolean valid = mEmulator.isShellLineValid();
-        if (valid != mShellLineWasValid) {
-            // The input type itself changes with validity, and that can only be renegotiated by
-            // restarting input; onCreateInputConnection() then re-seeds the mirror.
-            mShellLineWasValid = valid;
+        if (mShellMirrorState.beginPromptIfNew(mEmulator.getShellPromptGeneration())) {
+            // A new prompt: both sides restart their query ids from zero, so the report the shell
+            // sends with this prompt is current even though it carries id 0.
+            removeCallbacks(mShellLineQueryTimeoutRunnable);
             mShellLineSerialSeen = -1;
-            // Both sides reset their id at a prompt boundary so they cannot drift apart.
-            mShellPollId = 0;
+        }
+
+        boolean active = mEmulator.isShellLineValid() && mShellMirrorState.isTrusted();
+        if (active != mShellMirrorActive) {
+            // The input type itself changes with this, and that can only be renegotiated by
+            // restarting input; onCreateInputConnection() then re-seeds the mirror.
+            mShellMirrorActive = active;
+            mShellLineSerialSeen = -1;
             mShellInputConnection = null;
             InputMethodManager imm = getInputMethodManager();
             if (imm != null) imm.restartInput(this);
             return;
         }
-        if (!valid || mShellInputConnection == null) return;
-
-        if (mShellWritesPending) return;
-        // Ignore a reply to a poll older than the last one we sent: it describes the line before
-        // keystrokes that have since gone out, and adopting it would re-send them.
-        if (mEmulator.getShellLineReportId() != mShellPollId) return;
+        if (!active || mShellInputConnection == null) return;
 
         long serial = mEmulator.getShellLineSerial();
         if (serial == mShellLineSerialSeen) return;
         mShellLineSerialSeen = serial;
+
+        if (!mShellMirrorState.shouldAdoptReport(mEmulator.getShellLineReportId())) return;
+        removeCallbacks(mShellLineQueryTimeoutRunnable);
+
         if (mShellInputConnection.adoptShellLine(mEmulator.getShellLine(), mEmulator.getShellLineCursor())) {
             mShellInputConnection.notifyImeOfChange(getInputMethodManager());
         }
@@ -425,7 +465,11 @@ public final class TerminalView extends View {
         // an alternate view is not selected, like an EditText. This is necessary if an activity is
         // initially started with the alternate view or if activity is returned to from another app
         // and the alternate view was the one selected the last time.
-        if (mClient.isTerminalViewSelected() && mEmulator != null && mEmulator.isShellLineValid()) {
+        // shouldEnforceCharBasedInput() is a setting users turn on to get a usable terminal with
+        // keyboards that misbehave (Samsung stock, #686). Handing exactly those users a full text
+        // field would override the choice they made to work around their keyboard.
+        if (mClient.isTerminalViewSelected() && !mClient.shouldEnforceCharBasedInput()
+            && mEmulator != null && mEmulator.isShellLineValid() && mShellMirrorState.isTrusted()) {
             // An integrated shell is at a prompt and has told us what it is editing, so we can be
             // an ordinary text field: gesture typing, autocorrect, cursor gestures and word-level
             // deletion all work against the document served by TerminalInputConnection.
@@ -447,11 +491,12 @@ public final class TerminalView extends View {
             mShellInputConnection = new TerminalInputConnection(this);
             mShellInputConnection.adoptShellLine(line, cursor);
             mShellLineSerialSeen = mEmulator.getShellLineSerial();
-            mShellLineWasValid = true;
+            mShellMirrorActive = true;
             return mShellInputConnection;
         }
 
         mShellInputConnection = null;
+        mShellMirrorActive = false;
 
         if (mClient.isTerminalViewSelected()) {
             if (mClient.shouldEnforceCharBasedInput()) {
