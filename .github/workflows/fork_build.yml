@@ -111,6 +111,15 @@ jobs:
           path: ime-sync/ime-sync.fish
           if-no-files-found: error
 
+      # On its own, because the combined artifact carries all five ABIs and is ~270 MB while a
+      # single arm64 APK is ~36 MB - the difference between a usable phone download and not.
+      - name: Attach the arm64-v8a APK on its own
+        uses: actions/upload-artifact@v6
+        with:
+          name: termux-arm64-v8a-${{ github.sha }}
+          path: ${{ env.APK_DIR }}/*arm64-v8a.apk
+          if-no-files-found: error
+
       # Small, self-contained, and the only artifact that can be installed next to a real
       # Termux - so it is built unconditionally, signed key or not.
       - name: Build the IME harness APK
