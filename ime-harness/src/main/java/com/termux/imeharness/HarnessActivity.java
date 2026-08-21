@@ -69,6 +69,9 @@ public final class HarnessActivity extends Activity {
         // dereferences it as soon as the view has a width.
         mTerminalView.setTextSize(dpToPx(9));
         mTerminalView.setTerminalViewClient(new HarnessViewClient());
+        // The whole point of the harness is seeing what a real keyboard does, so log it here.
+        // adb logcat -s TerminalView:I ImeHarness:I
+        mTerminalView.setIsTerminalViewKeyLoggingEnabled(true);
         setContentView(mTerminalView);
 
         // attachSession -> updateSize needs a laid-out view, so wait for the first pass.

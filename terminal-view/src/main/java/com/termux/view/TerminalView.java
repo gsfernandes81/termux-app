@@ -385,6 +385,15 @@ public final class TerminalView extends View {
             && mEmulator != null && mEmulator.isShellLineValid() && mShellMirrorState.isTrusted();
     }
 
+    /**
+     * Log an IME call, when terminal view key logging is on. Off by default and silent, but it is
+     * the only way to see what a given keyboard actually asked for - an autocorrect that deletes
+     * the wrong number of characters is otherwise indistinguishable from a dozen other causes.
+     */
+    void logImeCall(String message) {
+        if (TERMINAL_VIEW_KEY_LOGGING_ENABLED && mClient != null) mClient.logInfo(LOG_TAG, "IME: " + message);
+    }
+
     /** Write to the shell on behalf of the IME. */
     void sendShellLineBytes(String bytes) {
         if (mTermSession != null && bytes != null && !bytes.isEmpty()) mTermSession.write(bytes);

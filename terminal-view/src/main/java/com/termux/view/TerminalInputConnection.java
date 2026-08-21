@@ -113,14 +113,25 @@ final class TerminalInputConnection extends BaseInputConnection {
         cursor = clamp(cursor, 0, line.length());
         mPendingLine = line;
         mPendingCursor = cursor;
-        if (TextUtils.equals(mText, line) && mCursor == cursor) return false;
-        mText.clear();
-        mText.append(line);
+
+        boolean textChanged = !TextUtils.equals(mText, line);
+        if (!textChanged && mCursor == cursor) return false;
+
+        if (textChanged) {
+            mText.clear();
+            mText.append(line);
+            // Only a change to the TEXT makes a composing run meaningless. Clearing it for a
+            // cursor-only report tells the IME its composition ended when it did not, and the IME
+            // then freezes its idea of the current word at whatever length it had at that instant:
+            // autocorrect a word to a longer one and the next delete-word gesture removes the
+            // pre-correction length, leaving the tail behind. The cursor moves on its own during
+            // ordinary composing, so this fired constantly.
+            mComposingStart = mComposingEnd = -1;
+        } else if (mComposingEnd > line.length()) {
+            // Same text, but the run no longer fits - drop it rather than report a bad range.
+            mComposingStart = mComposingEnd = -1;
+        }
         mCursor = cursor;
-        // The shell rewrote the line underneath the IME, so any composing run it was building no
-        // longer refers to anything. Leaving it set would make the next gesture-typed word replace
-        // a range of the *new* text.
-        mComposingStart = mComposingEnd = -1;
         return true;
     }
 
@@ -150,6 +161,7 @@ final class TerminalInputConnection extends BaseInputConnection {
 
     @Override
     public CharSequence getTextBeforeCursor(int length, int flags) {
+        mView.logImeCall("getTextBeforeCursor(" + length + ") " + describe());
         if (length < 0) return null;
         int start = clamp(mCursor - length, 0, mText.length());
         int end = clamp(mCursor, start, mText.length());
@@ -222,18 +234,21 @@ final class TerminalInputConnection extends BaseInputConnection {
 
     @Override
     public boolean commitText(CharSequence text, int newCursorPosition) {
+        mView.logImeCall("commitText(\"" + text + "\", " + newCursorPosition + ") " + describe());
         replaceComposingOrCursorRun(text, true);
         return true;
     }
 
     @Override
     public boolean setComposingText(CharSequence text, int newCursorPosition) {
+        mView.logImeCall("setComposingText(\"" + text + "\", " + newCursorPosition + ") " + describe());
         replaceComposingOrCursorRun(text, false);
         return true;
     }
 
     @Override
     public boolean setComposingRegion(int start, int end) {
+        mView.logImeCall("setComposingRegion(" + start + ", " + end + ") " + describe());
         mComposingStart = clamp(Math.min(start, end), 0, mText.length());
         mComposingEnd = clamp(Math.max(start, end), 0, mText.length());
         return true;
@@ -241,6 +256,7 @@ final class TerminalInputConnection extends BaseInputConnection {
 
     @Override
     public boolean finishComposingText() {
+        mView.logImeCall("finishComposingText() " + describe());
         mComposingStart = mComposingEnd = -1;
         return true;
     }
@@ -281,6 +297,7 @@ final class TerminalInputConnection extends BaseInputConnection {
 
     @Override
     public boolean deleteSurroundingText(int beforeLength, int afterLength) {
+        mView.logImeCall("deleteSurroundingText(" + beforeLength + ", " + afterLength + ") " + describe());
         if (beforeLength < 0 || afterLength < 0) return false;
         int start = Math.max(0, mCursor - beforeLength);
         int end = Math.min(mText.length(), mCursor + afterLength);
@@ -308,6 +325,7 @@ final class TerminalInputConnection extends BaseInputConnection {
 
     @Override
     public boolean setSelection(int start, int end) {
+        mView.logImeCall("setSelection(" + start + ", " + end + ") " + describe());
         // This is the spacebar-hold cursor gesture, and the tap-to-place caret. There is no
         // selection to set, so honour the caret and drop the range.
         int target = clamp(end, 0, mText.length());
@@ -421,6 +439,12 @@ final class TerminalInputConnection extends BaseInputConnection {
         StringBuilder sb = new StringBuilder(s.length() * count);
         for (int i = 0; i < count; i++) sb.append(s);
         return sb.toString();
+    }
+
+    /** State as the IME would see it, for the log line. */
+    private String describe() {
+        return "| text=\"" + mText + "\" cursor=" + mCursor
+            + " composing=[" + mComposingStart + "," + mComposingEnd + "]";
     }
 
     private static int clamp(int value, int min, int max) {
