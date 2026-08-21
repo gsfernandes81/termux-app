@@ -31,10 +31,32 @@ Check the size first - this lands on shared storage, not in your data allowance:
 Then, in your **current** Termux:
 
     termux-setup-storage        # if you have not already
-    tar -zcf /sdcard/termux-backup.tar.gz -C /data/data/com.termux/files ./home ./usr
+    tar -zcf /sdcard/termux-backup.tar.gz -C /data/data/com.termux \
+        --exclude='files/usr/tmp/*' --exclude='files/usr-staging' \
+        ./files ./shared_prefs
 
-Everything is inside those two: installed packages, `~/.termux/termux.properties`, your extra-keys
-row, `~/.termux/tasker/` scripts, shell history, ssh keys.
+Back up `files/` whole rather than `files/home` and `files/usr` individually. Termux also defines
+`files/apps/<package>` (`TermuxConstants.TERMUX_APPS_DIR_PATH`), which is under neither, and taking
+the parent means anything added there later is covered without having to notice.
+
+`shared_prefs/` is the app's own settings - font size, keyboard toggles, session state - and lives
+outside `files/` entirely. Termux's shell runs as the app's own uid so it can read it; if `ls`
+denies it, skip it, the only loss is app settings.
+
+That covers installed packages, `~/.termux/termux.properties`, the extra-keys row,
+`~/.termux/tasker/` scripts, `~/.shortcuts`, `~/.termux/boot/`, shell history and ssh keys.
+
+## What a backup cannot carry
+
+- **App-private external storage.** `~/storage/external-1` points into
+  `/storage/<card>/Android/data/com.termux/`, which Android deletes on uninstall. Copy anything
+  there to `/sdcard` first. The other `~/storage` links (shared, downloads, dcim, ...) point at
+  shared storage and survive.
+- **Granted permissions.** Storage, notifications, battery-optimisation exemption, Draw-over-apps
+  for Termux:Tasker foreground commands, and Tasker's `com.termux.permission.RUN_COMMAND` grant all
+  have to be given again.
+- **Home-screen widgets and shortcuts.** The launcher entries break; the scripts behind them are in
+  `~/.shortcuts` and come back with the backup.
 
 **Verify the archive before you uninstall anything** - an uninstall wipes
 `/data/data/com.termux` and there is no second chance:
@@ -52,8 +74,11 @@ row, `~/.termux/tasker/` scripts, shell history, ssh keys.
 
 In the new Termux:
 
-    tar -zxf /sdcard/termux-backup.tar.gz -C /data/data/com.termux/files \
+    tar -zxf /sdcard/termux-backup.tar.gz -C /data/data/com.termux \
         --recursive-unlink --preserve-permissions
+
+Force-stop Termux and reopen it afterwards: `shared_prefs` is cached in memory by the running app,
+which would otherwise write its own copy back over the restored one on exit.
 
 This replaces the freshly unpacked `$PREFIX` with yours. It is what the Termux wiki recommends, and
 it is doing something slightly alarming - `tar` lives in the directory it is replacing. It works
@@ -61,7 +86,7 @@ because the binary is already loaded, but if it does fail partway you can recove
 app's data and letting it unpack a fresh bootstrap, then trying again with Android's own tar, which
 lives outside `$PREFIX`:
 
-    /system/bin/toybox tar xzf /sdcard/termux-backup.tar.gz -C /data/data/com.termux/files
+    /system/bin/toybox tar xzf /sdcard/termux-backup.tar.gz -C /data/data/com.termux
 
 Restart Termux afterwards. Nothing needs reinstalling.
 
